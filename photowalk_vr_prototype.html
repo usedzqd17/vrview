@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>PhotoWalk VR — prototype</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:#10141b; color:#f4f6fb; }
+  #panel { position:fixed; z-index:5; inset:0 auto 0 0; width:min(390px,100vw); overflow:auto;
+    padding:22px; background:rgba(16,20,27,.96); border-right:1px solid #343d4c; }
+  h1 { margin:0 0 8px; font-size:25px; }
+  p { color:#c3ccda; line-height:1.45; }
+  label { display:block; margin:18px 0 7px; font-weight:650; }
+  input[type=file] { width:100%; }
+  input[type=range] { width:100%; }
+  button { border:0; border-radius:12px; padding:12px 16px; background:#6b8cff; color:#071022;
+    font-weight:750; font-size:15px; cursor:pointer; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:14px; }
+  #status { font-size:13px; color:#aebbd0; min-height:38px; margin-top:12px; }
+  #hint { font-size:12px; color:#91a0b7; }
+  #view { position:fixed; inset:0 0 0 min(390px,100vw); }
+  #view canvas { display:block; width:100%; height:100%; }
+  @media(max-width:700px) {
+    #panel { width:100%; height:auto; max-height:52vh; inset:0 0 auto 0; border-right:0; border-bottom:1px solid #343d4c; }
+    #view { inset:52vh 0 0 0; }
+  }
+</style>
+</head>
+<body>
+<section id="panel">
+  <h1>PhotoWalk VR</h1>
+  <p>Prototype Quest 3 : importe une photo, puis déplace physiquement ta tête et ton corps dans une petite zone pour obtenir un effet de profondeur.</p>
+  <label for="photo">1. Choisir une photo</label>
+  <input id="photo" type="file" accept="image/*">
+  <label for="depth">2. Intensité du relief <span id="depthValue">0,18</span></label>
+  <input id="depth" type="range" min="0" max="0.5" step="0.01" value="0.18">
+  <label for="scale">Échelle de la scène <span id="scaleValue">1,0</span></label>
+  <input id="scale" type="range" min="0.6" max="1.8" step="0.05" value="1">
+  <div class="row">
+    <button id="vr" disabled>Entrer en VR</button>
+    <button id="reset" type="button">Recentrer</button>
+  </div>
+  <div id="status">En attente d'une photo.</div>
+  <p id="hint">Important : cette première version utilise la luminosité de l'image comme profondeur approximative (pas une IA). Le relief peut donc être faux. Le Quest doit ouvrir cette page en HTTPS pour activer WebXR.</p>
+</section>
+<div id="view"></div>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import { VRButton } from 'https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/webxr/VRButton.js';
+
+const mount = document.querySelector('#view');
+const status = document.querySelector('#status');
+const vrButton = document.querySelector('#vr');
+const photoInput = document.querySelector('#photo');
+const depthInput = document.querySelector('#depth');
+const scaleInput = document.querySelector('#scale');
+let renderer, scene, camera, mesh, material, texture, imageAspect = 1;
+let depthAmount = Number(depthInput.value), sceneScale = Number(scaleInput.value);
+let currentUrl = null;
+
+scene = new THREE.Scene();
+scene.background = new THREE.Color(0x10141b);
+camera = new THREE.PerspectiveCamera(70, 1, 0.01, 30);
+camera.position.set(0, 0, 0.05);
+renderer = new THREE.WebGLRenderer({antialias:true, alpha:false});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.xr.enabled = true;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+mount.appendChild(renderer.domElement);
+
+function makePhoto(url) {
+  new THREE.TextureLoader().load(url, (loaded) => {
+    if (texture) texture.dispose();
+    texture = loaded;
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    imageAspect = loaded.image.width / loaded.image.height;
+    if (mesh) {
+      scene.remove(mesh);
+      mesh.geometry.dispose();
+    }
+    const width = 3.2 * Math.min(imageAspect, 1.8) * sceneScale;
+    const height = width / imageAspect;
+    const geometry = new THREE.PlaneGeometry(width, height, 220, 160);
+    material = new THREE.ShaderMaterial({
+      uniforms: {
+        uPhoto: {value:texture},
+        uDepth: {value:depthAmount},
+        uAspect: {value:imageAspect}
+      },
+      vertexShader: `
+        uniform sampler2D uPhoto;
+        uniform float uDepth;
+        varying vec2 vUv;
+        varying float vShade;
+        void main() {
+          vUv = uv;
+          vec4 px = texture2D(uPhoto, uv);
+          float lum = dot(px.rgb, vec3(0.299,0.587,0.114));
+          // Heuristique de démonstration : luminosité = profondeur.
+          float z = (lum - 0.5) * uDepth;
+          vec3 p = position;
+          p.z += z;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(p,1.0);
+        }`,
+      fragmentShader: `
+        uniform sampler2D uPhoto;
+        varying vec2 vUv;
+        void main() {
+          gl_FragColor = texture2D(uPhoto, vUv);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }`,
+      side:THREE.DoubleSide
+    });
+    mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(0, 0, -2.4);
+    scene.add(mesh);
+    camera.position.set(0,0,0.05);
+    vrButton.disabled = false;
+    status.textContent = 'Photo chargée. Mets le casque et teste le bouton « Entrer en VR ».';
+  }, undefined, (err) => {
+    status.textContent = 'Impossible de charger cette image.';
+    console.error(err);
+  });
+}
+
+photoInput.addEventListener('change', (event) => {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  if (currentUrl) URL.revokeObjectURL(currentUrl);
+  currentUrl = URL.createObjectURL(file);
+  makePhoto(currentUrl);
+});
+depthInput.addEventListener('input', () => {
+  depthAmount = Number(depthInput.value);
+  document.querySelector('#depthValue').textContent = depthAmount.toFixed(2).replace('.', ',');
+  if (material) material.uniforms.uDepth.value = depthAmount;
+});
+scaleInput.addEventListener('input', () => {
+  sceneScale = Number(scaleInput.value);
+  document.querySelector('#scaleValue').textContent = sceneScale.toFixed(1).replace('.', ',');
+  if (currentUrl) makePhoto(currentUrl);
+});
+document.querySelector('#reset').addEventListener('click', () => {
+  camera.position.set(0,0,0.05);
+  camera.rotation.set(0,0,0);
+  status.textContent = 'Vue recentrée.';
+});
+
+if (navigator.xr) {
+  navigator.xr.isSessionSupported('immersive-vr').then((supported) => {
+    if (supported) {
+      const button = VRButton.createButton(renderer);
+      button.textContent = 'Entrer en VR';
+      button.style.display = 'none';
+      document.body.appendChild(button);
+      vrButton.addEventListener('click', () => button.click());
+    } else {
+      status.textContent = 'WebXR immersive-vr non détecté. Ouvre cette page dans le navigateur du Quest 3.';
+    }
+  }).catch(() => {});
+} else {
+  status.textContent = 'WebXR indisponible dans ce navigateur. Essaie le navigateur du Quest 3 en HTTPS.';
+}
+
+function resize() {
+  const w = mount.clientWidth, h = mount.clientHeight;
+  camera.aspect = w / Math.max(h,1);
+  camera.updateProjectionMatrix();
+  renderer.setSize(w,h);
+}
+window.addEventListener('resize', resize);
+resize();
+renderer.setAnimationLoop(() => renderer.render(scene,camera));
+</script>
+</body>
+</html>
